@@ -4,12 +4,12 @@
  * 解决的问题：
  *   pi 只认 models.json 里的 contextWindow（缺失时硬编码兜底 128000），
  *   从不读上游 /v1/models 的 context_length / max_model_len；
- *   magpie 代理还会把 llmhub 部署的该字段丢成 null。
+ *   聚合代理还可能把该字段丢成 null。
  *
  * 本插件做三件事：
- *   1. 动态发现：从上游探测真实 context window（magpie → llmhub 直连回退），
- *      结果缓存到磁盘（TTL 6h），并自动修正 models.json 里缺失/仍为
- *      128000 兜底值的 contextWindow（写前备份）。
+ *   1. 动态发现：从模型配置的 baseUrl 探测真实 context window
+ *      （/models/<id> → /models 两级回退），结果缓存到磁盘（TTL 6h），并自动
+ *      修正 models.json 里缺失/仍为 128000 兜底值的 contextWindow（写前备份）。
  *   2. 80% 主动压缩：agent_settled 时若上下文 ≥ 80% × 有效窗口，主动 ctx.compact()。
  *      （有效窗口 = max(探测值, models.json 配置值)）
  *   3. 摘要模型可配置：默认不配置偏好 —— 压缩时返回 undefined，走 pi 默认压缩
@@ -48,17 +48,6 @@ const SUMMARY_HEADROOM = 2048;
 const SUMMARY_MAX_TOKENS_REASONING = 24576;
 /** 摘要请求整体超时；超时回落默认压缩 */
 const SUMMARY_TIMEOUT_MS = 5 * 60 * 1000;
-/** llmhub 直连地址（模型 id 需去掉 "llmhub/" 前缀查询） */
-/** llmhub 直连地址（模型 id 需去掉 "llmhub/" 前缀查询）。
- * 默认本机回环；自建/内网服务请设环境变量 LLMHUB_BASES（逗号分隔多个），
- * 空项会被过滤，列表为空则回落默认值。 */
-const LLMHUB_BASES: string[] = (() => {
-	const raw = (process.env.LLMHUB_BASES ?? "http://127.0.0.1:7860/v1")
-		.split(",")
-		.map((s) => s.trim())
-		.filter(Boolean);
-	return raw.length ? raw : ["http://127.0.0.1:7860/v1"];
-})();
 /** pi 的 models.json 中表示「没配、落兜底」的值 */
 const STALE_DEFAULT_WINDOW = 128000;
 
@@ -150,10 +139,8 @@ function pickEntry(data: any, modelId: string): any {
 			: data && typeof data === "object"
 				? [data]
 				: [];
-	const bare = modelId.replace(/^llmhub\//, "");
 	return (
 		list.find((m) => typeof m?.id === "string" && m.id.length > 0 && m.id === modelId) ??
-		list.find((m) => typeof m?.id === "string" && m.id.length > 0 && m.id === bare) ??
 		list.find((m) => typeof m?.id === "string" && m.id.length > 0 && modelId.endsWith(`/${m.id}`)) ??
 		null
 	);
@@ -202,8 +189,9 @@ async function resolveAuthHeaders(model: Model<any>, ctx?: any): Promise<Record<
 }
 
 /**
- * 探测一个模型的真实 context window（附带运行状态，llmhub 返回 status 字段时可得）。
- * 链路：代理 /v1/models/<id> → 代理 /v1/models → llmhub 直连（llmhub/ 前缀模型）。
+ * 探测一个模型的真实 context window（自带 running 状态：上游响应含
+ * status/state 字段时解析，自建推理服务常见；无则 undefined）。
+ * 链路：模型 baseUrl 的 /models/<id> → /models 两级回退；无 baseUrl 不发请求。
  */
 async function discoverWindow(model: Model<any>, force = false, ctx?: any): Promise<Discovery> {
 	const key = cacheKey(model);
@@ -218,13 +206,6 @@ async function discoverWindow(model: Model<any>, force = false, ctx?: any): Prom
 	if (base) {
 		tries.push(() => fetchJson(`${base}/models/${encodeURIComponent(model.id)}`, headers));
 		tries.push(() => fetchJson(`${base}/models`, headers));
-	}
-	if (model.id.startsWith("llmhub/")) {
-		const bare = model.id.slice("llmhub/".length);
-		for (const hub of LLMHUB_BASES) {
-			tries.push(() => fetchJson(`${hub}/models/${encodeURIComponent(bare)}`, {}));
-			tries.push(() => fetchJson(`${hub}/models`, {}));
-		}
 	}
 
 	for (const tryFetch of tries) {

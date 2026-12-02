@@ -52,14 +52,6 @@ cp models.json.example  ~/.pi/agent/models.json      # 换成你的模型清单�
 | `ssh-run.ts` | `ssh_run` 工具 + `/remote` 命令：远程执行不手写 `ssh host "…"`；提权文本先审批；需密码的远程 sudo 走**前台终端交接**——密码从键盘直达远端 pty，不经插件、不进会话记录，pi 只回收退出码 |
 | `tokps.ts` | 流式吞吐显示（tok/s） |
 
-### LLMHUB_BASES 环境变量
-
-`smart-context.ts` 探测 `llmhub/` 前缀模型窗口时会直连 llmhub 服务。默认地址为 `http://127.0.0.1:7860/v1`；自建或内网部署的服务通过环境变量指定，支持逗号分隔多个：
-
-```bash
-export LLMHUB_BASES="http://203.0.113.10:7860/v1,http://127.0.0.1:7860/v1"
-```
-
 ## 测试
 
 以下命令在发布仓库上全部通过（`workflows.test.mjs` 需要本机 PATH 里能找到 `pi`，用于解析宿主提供的 TypeBox）：
