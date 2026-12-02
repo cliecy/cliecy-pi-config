@@ -11,23 +11,26 @@ import { delimiter, dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 // Resolve host-provided TypeBox the same way Pi does when loading an extension.
 const candidates = (process.env.PATH ?? '').split(delimiter).map(p => join(p,'pi')).filter(existsSync);
-// 从 pi 可执行文件真实位置向上找含 node_modules/typebox 的目录；
-// 兼容多代安装布局（bin/ 与 install/releases/<ver>/node_modules 相距多层）
+// 从 pi 可执行文件真实位置向上找含 node_modules/typebox 的目录；兼容多代安装布局：
+//   - 包目录直装：<pkg>/node_modules/typebox
+//   - 版本化安装：<root>/install/releases/<ver>/node_modules/typebox
+//   - Homebrew：<Cellar>/pi-coding-agent/<ver>/libexec/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/typebox
 function findHost(start) {
   const seen = new Set();
   let dir = start;
   for (let i = 0; i < 10 && !seen.has(dir); i++) {
     seen.add(dir);
-    if (existsSync(join(dir,'node_modules','typebox'))) return dir;
+    const tries = [dir, join(dir,'libexec','lib','node_modules','@earendil-works','pi-coding-agent')];
     const rel = join(dir,'install','releases');
-    if (existsSync(rel)) for (const v of readdirSync(rel)) {
-      if (existsSync(join(rel,v,'node_modules','typebox'))) return join(rel,v);
-    }
+    if (existsSync(rel)) for (const v of readdirSync(rel)) tries.push(join(rel,v));
+    const hit = tries.find(d => existsSync(join(d,'node_modules','typebox')));
+    if (hit) return hit;
     const parent = dirname(dir); if (parent === dir) break; dir = parent;
   }
   return undefined;
 }
-const host = candidates.length ? findHost(dirname(realpathSync(candidates[0]))) : undefined;
+const host = candidates.map(p => findHost(dirname(realpathSync(p)))).find(Boolean);
+if (!host) throw new Error('找不到 pi 安装内的 typebox：请确认 PATH 里有 pi（workflows 测试需用宿主 TypeBox 解析扩展）');
 if (host) registerHooks({resolve(spec,ctx,next){return next(spec,spec==='typebox'?{...ctx,parentURL:pathToFileURL(join(host,'package.json')).href}:ctx);}});
 const {default:planMode}=await import('../extensions/plan-mode/index.ts');
 const {default:goal}=await import('../extensions/goal.ts');

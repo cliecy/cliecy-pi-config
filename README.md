@@ -54,7 +54,7 @@ cp models.json.example  ~/.pi/agent/models.json      # 换成你的模型清单�
 
 ## 测试
 
-以下命令在发布仓库上全部通过（`workflows.test.mjs` 需要本机 PATH 里能找到 `pi`，用于解析宿主提供的 TypeBox；`ask-sudo.test.mjs` 用 `tests/typebox-stub.mjs` 桩，不依赖 pi，在 macOS 上也会伪装 Linux 跑全套通道用例）：
+以下命令在发布仓库上全部通过（`workflows.test.mjs` 需要本机 PATH 里能找到 `pi`，用于解析宿主提供的 TypeBox，支持包目录直装、`install/releases` 与 Homebrew 三种安装布局；`ask-sudo.test.mjs` 用 `tests/typebox-stub.mjs` 桩，不依赖 pi，在 macOS 上也会伪装 Linux 跑全套通道用例）：
 
 ```bash
 node --test tests/*.test.mjs
