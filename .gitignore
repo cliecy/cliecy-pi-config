@@ -1,0 +1,17 @@
+# 凭据与个人真实配置——严禁提交；仓库只分发 *.example 与扩展代码
+auth.json
+mcp-auth.json
+models-store.json
+models.json
+settings.json
+mcp.json
+plan.md
+# 缓存与会话
+cache/
+sessions/
+# 工具自动生成的备份
+models.json.before-*
+# 私有/本地专属扩展不进入公开仓库
+extensions/magpie.ts
+# 二进制
+bin/

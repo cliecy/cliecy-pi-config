@@ -1,0 +1,9 @@
+{
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
+  "defaultProvider": "your-provider",
+  "defaultModel": "your-provider/your-model",
+  "defaultThinkingLevel": "high",
+  "enabledModels": [
+    "your-provider/your-model"
+  ]
+}
