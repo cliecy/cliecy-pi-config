@@ -174,7 +174,10 @@ function runTtySudo(
 		const timer = setTimeout(hardKill, timeoutMs);
 		const onAbort = () => hardKill();
 		signal?.addEventListener("abort", onAbort, { once: true });
+		let settled = false; // error 之后 close 还会补发一次：防重入，TUI 只能恢复一次
 		const finish = () => {
+			if (settled) return;
+			settled = true;
 			clearTimeout(timer);
 			signal?.removeEventListener("abort", onAbort);
 			try {
@@ -203,15 +206,8 @@ function runTtySudo(
 export const __internals = { hasSudoToken, isSudoPasswordNeeded };
 
 /** ssh 固定参数；mux=false 时不走 ControlMaster（兜底重试用） */
-function sshArgs(host: string, mux: boolean, feedStdin = false): string[] {
-	const args = [
-		"-o",
-		"BatchMode=yes",
-		"-o",
-		`ConnectTimeout=${CONNECT_TIMEOUT_SEC}`,
-		"-T",
-	];
-	if (!feedStdin) args.push("-n");
+function sshArgs(host: string, mux: boolean): string[] {
+	const args = ["-o", "BatchMode=yes", "-o", `ConnectTimeout=${CONNECT_TIMEOUT_SEC}`, "-T", "-n"];
 	if (mux)
 		args.push(
 			"-o",

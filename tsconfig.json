@@ -1,0 +1,8 @@
+{
+	"compilerOptions": {
+		"baseUrl": ".",
+		"paths": {
+			"typebox": ["./tests/typebox-stub.mjs"]
+		}
+	}
+}

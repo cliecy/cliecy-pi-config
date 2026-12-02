@@ -7,7 +7,7 @@
 ```
 extensions/   12 个 pi 扩展（advisor、ask-sudo、auto-recover、btw、changes、
               doctor、goal、handoff、jobs、plan-mode/、smart-context、ssh-run、tokps）
-tests/        node:test 与 python 测试（8 组，全部通过）
+tests/        node:test 与 python 测试（9 组）
 sync.sh       双向同步脚本（严格白名单，见下）
 *.example     settings / mcp / models 的空白示例（从零起草，不含任何真实值）
 keybindings.json
@@ -39,7 +39,7 @@ cp models.json.example  ~/.pi/agent/models.json      # 换成你的模型清单�
 | 扩展 | 功能 |
 |---|---|
 | `advisor.ts` | 在重大决策、卡壳或需要第二意见时咨询更强的顾问模型 |
-| `ask-sudo.ts` | 本地管理员命令的桌面/终端审批框（KDE `pkexec`、Hyprland `hyprpolkitagent`、macOS `osascript`），密码只在系统认证框输入 |
+| `ask-sudo.ts` | 本地管理员命令：pi 内确认后提权执行。桌面会话走 polkit 图形认证框（macOS 走 `osascript`）；SSH 等无头会话由 pi **让出前台终端**，以你的身份启动 `pkttyagent` 后运行 `pkexec`，密码从键盘直达认证代理，不经插件、不进会话记录。绕开了 polkit ≥127 下 pkexec 内置文本代理「输对密码也认证失败」的上游问题（[polkit#686](https://github.com/polkit-org/polkit/issues/686)）；无 polkit 时降级为交互式 `sudo -H` |
 | `auto-recover.ts` | 异常中止后自动续跑兜底 |
 | `btw.ts` | 侧聊通道，不污染主对话 |
 | `changes/` | `/changes`：本轮工作区文件变化快照与对比 |
@@ -54,7 +54,7 @@ cp models.json.example  ~/.pi/agent/models.json      # 换成你的模型清单�
 
 ## 测试
 
-以下命令在发布仓库上全部通过（`workflows.test.mjs` 需要本机 PATH 里能找到 `pi`，用于解析宿主提供的 TypeBox）：
+以下命令在发布仓库上全部通过（`workflows.test.mjs` 需要本机 PATH 里能找到 `pi`，用于解析宿主提供的 TypeBox；`ask-sudo.test.mjs` 用 `tests/typebox-stub.mjs` 桩，不依赖 pi，在 macOS 上也会伪装 Linux 跑全套通道用例）：
 
 ```bash
 node --test tests/*.test.mjs
