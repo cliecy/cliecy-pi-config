@@ -5,9 +5,10 @@
 ## 仓库内容
 
 ```
-extensions/   12 个 pi 扩展（advisor、ask-sudo、auto-recover、btw、changes、
-              doctor、goal、handoff、jobs、plan-mode/、smart-context、ssh-run、tokps）
-tests/        node:test 与 python 测试（9 组）
+extensions/   15 个 pi 扩展（advisor、ask-sudo、auto-mode/、auto-recover、btw、changes/、
+              doctor/、goal、handoff、jobs/、plan-mode/、smart-context、ssh-run、tokps、
+              web-search）及公共辅助模块 _shared/aux-llm.ts
+tests/        bun / node:test 与 python 测试
 sync.sh       双向同步脚本（严格白名单，见下）
 *.example     settings / mcp / models 的空白示例（从零起草，不含任何真实值）
 keybindings.json
@@ -38,19 +39,21 @@ cp models.json.example  ~/.pi/agent/models.json      # 换成你的模型清单�
 
 | 扩展 | 功能 |
 |---|---|
-| `advisor.ts` | 在重大决策、卡壳或需要第二意见时咨询更强的顾问模型 |
+| `advisor.ts` | 在重大决策、卡壳或需要第二意见时咨询更强的顾问模型；默认仅保留连续 3 次报错兜底不打扰强模型，弱模型可 `/advisor auto on` 开启每轮复核 |
 | `ask-sudo.ts` | 本地管理员命令：pi 内确认后提权执行。桌面会话走 polkit 图形认证框（macOS 走 `osascript`）；SSH 等无头会话由 pi **让出前台终端**，以你的身份启动 `pkttyagent` 后运行 `pkexec`，密码从键盘直达认证代理，不经插件、不进会话记录。绕开了 polkit ≥127 下 pkexec 内置文本代理「输对密码也认证失败」的上游问题（[polkit#686](https://github.com/polkit-org/polkit/issues/686)）；无 polkit 时降级为交互式 `sudo -H` |
-| `auto-recover.ts` | 异常中止后自动续跑兜底 |
-| `btw.ts` | 侧聊通道，不污染主对话 |
-| `changes/` | `/changes`：本轮工作区文件变化快照与对比 |
-| `doctor/` | `/doctor`：配置诊断（仓库默认值 vs 安装版 vs 会话加载值） |
+| `auto-mode/` | 分层命令审批门：默认 `light` 模式（强模型松绑，仅守高危黑名单 + 越界敏感写保护，零 LLM 延迟）；弱模型可切 `/auto mode balanced\|strict` 开启灰区分类器 + advisor 复判，支持 `/auto model` 独立快模型与本会话放行同类 |
+| `auto-recover.ts` | 异常中止自动续跑兜底（默认关闭避免劫持手动 Esc/Ctrl-C 中断，`/recover on` 全局持久化开启） |
+| `btw.ts` | 侧聊通道（`/btw` 或显式 `btw:`），不污染主对话 |
+| `changes/` | `/changes`：本轮工作区文件变化快照与对比（含旧快照自动清理与敏感文件不落盘保护） |
+| `doctor/` | `/doctor`：配置诊断（仓库默认值 vs 安装版 vs 会话加载值，仅展示差异摘要） |
 | `goal.ts` | 目标跟踪与完成度检查 |
 | `handoff.ts` | `/handoff`：跨会话交接摘要 |
-| `jobs/` | `job_start/job_status/job_log`：后台任务，人机共用同一套作业模型 |
+| `jobs/` | `job_start/job_status/job_log/job_stop`：后台任务，人机共用同一套作业模型 |
 | `plan-mode/` | `/plan`：计划模式，临时收窄工具集防执行副作用 |
 | `smart-context.ts` | 上下文窗口动态发现 + 80% 阈值压缩 + 可配置摘要模型（`/smartctx summarizer <模型前缀｜off>`，默认由当前模型自压摘要） |
 | `ssh-run.ts` | `ssh_run` 工具 + `/remote` 命令：远程执行不手写 `ssh host "…"`；提权文本先审批；需密码的远程 sudo 走**前台终端交接**——密码从键盘直达远端 pty，不经插件、不进会话记录，pi 只回收退出码 |
-| `tokps.ts` | 流式吞吐显示（tok/s） |
+| `tokps.ts` | 流式吞吐显示（tok/s，区分中英文估算） |
+| `web-search.ts` | `/search` + `web_search`/`web_fetch`：经 Exa 公共 MCP 联网搜索并按需阅读原文（支持 `/search-model` 独立阅读模型） |
 
 ## 测试
 

@@ -3,7 +3,7 @@ import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { isSafeCommand, parsePlan, type TodoItem } from "./utils.ts";
+import { parsePlan, type TodoItem } from "./utils.ts";
 
 type Mode = "idle" | "planning" | "running" | "paused" | "done";
 interface Plan {
@@ -22,8 +22,9 @@ interface LegacyPlan {
 }
 const fresh = (): Plan => ({ mode: "idle", id: "", source: "", todos: [] });
 const HELP = "/plan · 切换规划模式\n/plan run [文件] · 执行文件，默认 plan.md\n/plan execute · 执行会话草稿\n/plan status 或 /todos · 查看步骤和依据\n/plan pause · 暂停执行\n/plan resume · 从当前步骤继续\n/plan clear · 清除当前计划";
-const BLOCKED_IN_PLAN = new Set(["edit", "write", "job_start"]);
+const READ_ONLY = new Set(["read", "ls", "find", "grep", "questionnaire", "job_status", "job_log", "web_search", "web_fetch", "advisor"]);
 const REPORT = "plan_step";
+const MAX_INJECTED_DOC_CHARS = 16_000;
 
 export default function planModeExtension(pi: ExtensionAPI) {
 	let plan = fresh();
@@ -35,6 +36,7 @@ export default function planModeExtension(pi: ExtensionAPI) {
 	const label = () => ({ idle: "空闲", planning: "规划中", running: "执行中", paused: "已暂停", done: "已完成" })[plan.mode];
 
 	function render(ctx: ExtensionContext) {
+		if (!ctx.hasUI) return;
 		const step = current();
 		ctx.ui.setStatus("plan-mode", plan.mode === "idle" ? undefined : `计划 ${label()} ${plan.todos.length ? count() : ""}`.trim());
 		const lines = [step?.section, step && `${step.step}. ${step.text.slice(0, 110)}`, plan.reason].filter((s): s is string => Boolean(s));
@@ -56,7 +58,7 @@ export default function planModeExtension(pi: ExtensionAPI) {
 		const active = (plan.toolsBeforePlanMode ?? pi.getActiveTools()).filter(t => t !== REPORT);
 		if (plan.mode === "planning") {
 			plan.toolsBeforePlanMode ??= active;
-			pi.setActiveTools([...new Set([...active.filter(t => !BLOCKED_IN_PLAN.has(t)), "read", "bash", "ls", "find", "grep", "questionnaire"])]);
+			pi.setActiveTools(active.filter(t => READ_ONLY.has(t)));
 		} else {
 			pi.setActiveTools(plan.mode === "running" ? [...active, REPORT] : active);
 			delete plan.toolsBeforePlanMode;
@@ -177,19 +179,24 @@ export default function planModeExtension(pi: ExtensionAPI) {
 
 	pi.on("tool_call", event => {
 		if (plan.mode !== "planning") return;
-		if (BLOCKED_IN_PLAN.has(event.toolName) || (event.toolName === "bash" && !isSafeCommand(event.input.command as string))) {
+		if (!READ_ONLY.has(event.toolName) || !plan.toolsBeforePlanMode?.includes(event.toolName)) {
 			return { block: true, reason: "当前处于规划模式。" };
 		}
 	});
 	function modeInstruction() {
 		if (plan.mode === "planning") return "Explore in planning mode. Use read-only operations. Write the proposed steps in visible Markdown under a Plan: header, using a numbered list.";
-		if (plan.mode === "running") return `${document}\n\n${instruction()}`;
+		if (plan.mode === "running") {
+			const clipped = document.length > MAX_INJECTED_DOC_CHARS
+				? `${document.slice(0, MAX_INJECTED_DOC_CHARS)}\n…（计划正文已截断，完整内容见 ${plan.source}）`
+				: document;
+			return `${clipped}\n\n${instruction()}`;
+		}
 		if (plan.mode === "paused") return `Plan execution is paused: ${plan.reason}. Only the user can resume it with /plan resume.`;
 	}
 	pi.on("context", event => {
 		const messages = event.messages.filter(m => m.role !== "custom" || !["plan-mode-context", "plan-execution-context"].includes(m.customType));
 		const content = modeInstruction();
-		if (content) messages.push({ role: "custom", customType: "plan-mode-context", content, display: false, timestamp: Date.now() });
+		if (content) messages.push({ role: "custom", customType: "plan-mode-context", content, display: false, timestamp: 0 });
 		if (content || messages.length !== event.messages.length) return { messages };
 	});
 	pi.on("agent_start", () => {
@@ -197,6 +204,7 @@ export default function planModeExtension(pi: ExtensionAPI) {
 	});
 	pi.on("agent_before_settle", (event, ctx) => {
 		if (plan.mode !== "running") return;
+		if (event.continue) return;
 		if (event.outcome !== "completed") {
 			pause(ctx, `本轮执行异常结束 (${event.outcome})。`);
 			return;
@@ -213,8 +221,10 @@ export default function planModeExtension(pi: ExtensionAPI) {
 		const reply = event.messages.findLast(m => m.role === "assistant");
 		if (reply?.role !== "assistant" || reply.stopReason === "error" || reply.stopReason === "aborted") return;
 		const visible = reply.content.filter(b => b.type === "text").map(b => b.text).join("\n");
-		const header = /^\s*(?:#+\s*)?(?:\*\*)?(?:Plan|计划)\s*[:：]?(?:\*\*)?\s*$/im.exec(visible);
-		const todos = parsePlan(header ? visible.slice(header.index + header[0].length) : visible);
+		// 仅识别显式计划标题，避免把规划阶段普通问答中的 1. 2. 3. 列表误判成计划草稿并弹窗
+		const header = /^\s*(?:#+\s*)?(?:\*\*)?(?:(?:Implementation|Action|Execution)\s+)?(?:Plan|计划|实施计划|执行计划)\s*[:：]?(?:\*\*)?\s*$/im.exec(visible);
+		if (!header) return;
+		const todos = parsePlan(visible.slice(header.index + header[0].length));
 		if (!todos.length) return;
 		loadDocument("会话计划", visible, todos);
 		save(ctx);
@@ -233,8 +243,8 @@ export default function planModeExtension(pi: ExtensionAPI) {
 		}
 	});
 
-	function restore(ctx: ExtensionContext) {
-		if (plan.mode === "planning") {
+	function restore(ctx: ExtensionContext, switchingBranch = false) {
+		if (switchingBranch && plan.mode === "planning") {
 			plan.mode = "idle";
 			configureTools();
 		}
@@ -249,6 +259,7 @@ export default function planModeExtension(pi: ExtensionAPI) {
 		else if (saved) {
 			plan = { ...plan, mode: saved.executing ? "running" : saved.enabled ? "planning" : "idle", source: "旧版会话计划", id: randomUUID(), todos: saved.todos ?? [], toolsBeforePlanMode: saved.toolsBeforePlanMode };
 		} else if (pi.getFlag("plan") === true) plan.mode = "planning";
+		delete plan.toolsBeforePlanMode;
 		const source = branch.findLast(e => e.type === "custom" && e.customType === "plan-source" && (e.data as { id: string }).id === plan.id);
 		document = source?.type === "custom" ? (source.data as { body: string }).body : plan.todos.map(t => `${t.step}. ${t.text}`).join("\n");
 		if (plan.mode === "running") return pause(ctx, "已恢复会话进度，请核对当前步骤后继续。");
@@ -256,5 +267,5 @@ export default function planModeExtension(pi: ExtensionAPI) {
 		render(ctx);
 	}
 	pi.on("session_start", (_event, ctx) => restore(ctx));
-	pi.on("session_tree", (_event, ctx) => restore(ctx));
+	pi.on("session_tree", (_event, ctx) => restore(ctx, true));
 }

@@ -7,7 +7,7 @@ interface Goal {
   note: string;
   continuations: number;
   waitForJob?: string;
-  limit: number | null; // null means user-enabled forever mode
+  limit: number | null;
 }
 
 const ENTRY = "goal-state-v1";
@@ -26,6 +26,11 @@ const HELP = [
 export default function goalExtension(pi: ExtensionAPI) {
   let goal: Goal | null = null;
   let sessionCtx: ExtensionContext;
+  const FOREVER_SOFT_CAP = 30;
+  function unclaimJob(ctx: ExtensionContext, id?: string) {
+    if (!id) return;
+    pi.events.emit('jobs:unclaim', { session: ctx.sessionManager.getSessionId(), id });
+  }
   function lookup(ctx: ExtensionContext, id: string) {
     const request = { session: ctx.sessionManager.getSessionId(), id, claim: true, job: undefined as {status: string; code?: number | null} | undefined };
     pi.events.emit('jobs:lookup', request);
@@ -85,6 +90,7 @@ export default function goalExtension(pi: ExtensionAPI) {
         return;
       }
       if (command === "clear") {
+        unclaimJob(ctx, goal?.waitForJob);
         goal = null;
         save(ctx);
         ctx.ui.notify("Goal cleared.", "info");
@@ -95,6 +101,11 @@ export default function goalExtension(pi: ExtensionAPI) {
           ctx.ui.notify("Usage: /goal forever <objective>", "warning");
           return;
         }
+        if (!ctx.isIdle()) {
+          ctx.ui.notify("请等当前运行结束后再切换目标，或先中止当前运行。", "warning");
+          return;
+        }
+        unclaimJob(ctx, goal?.waitForJob);
         goal = {
           text: value || goal!.text, status: "active", note: "",
           continuations: 0, limit: null,
@@ -109,6 +120,10 @@ export default function goalExtension(pi: ExtensionAPI) {
           ctx.ui.notify("Set a goal first with /goal <objective>.", "warning");
           return;
         }
+        if (command === "resume" && !ctx.isIdle()) {
+          ctx.ui.notify("请等当前运行结束后再恢复目标。", "warning");
+          return;
+        }
         if (command === "limit") {
           const limit = value === "forever" ? null : Number(value);
           if (limit !== null && (!Number.isInteger(limit) || limit < 1 || limit > 100)) {
@@ -118,7 +133,10 @@ export default function goalExtension(pi: ExtensionAPI) {
           goal.limit = limit;
         } else {
           goal.status = command === "resume" ? "active" : command === "done" ? "done" : "paused";
-          if (command !== 'resume') delete goal.waitForJob;
+          if (command !== 'resume') {
+            unclaimJob(ctx, goal.waitForJob);
+            delete goal.waitForJob;
+          }
           goal.note = command === "resume" ? "" : `Marked ${goal.status} by user.`;
           if (command === "resume") goal.continuations = 0;
         }
@@ -132,6 +150,11 @@ export default function goalExtension(pi: ExtensionAPI) {
         ctx.ui.notify("Usage: /goal set <objective>", "warning");
         return;
       }
+      if (!ctx.isIdle()) {
+        ctx.ui.notify("请等当前运行结束后再设置新目标。", "warning");
+        return;
+      }
+      unclaimJob(ctx, goal?.waitForJob);
       goal = { text, status: "active", note: "", continuations: 0, limit: 5 };
       save(ctx);
       start();
@@ -200,11 +223,16 @@ export default function goalExtension(pi: ExtensionAPI) {
       save(ctx);
       return;
     }
-    // canContinue describes the context BEFORE our continuation message exists.
-    // Pi validates the runnable context after committing the entries below.
     if (goal.limit !== null && goal.continuations >= goal.limit) {
       goal.status = "paused";
       goal.note = "Automatic continuation stopped. Use /goal resume to continue.";
+      save(ctx);
+      ctx.ui.notify(goal.note, "info");
+      return;
+    }
+    if (goal.limit === null && goal.continuations >= FOREVER_SOFT_CAP) {
+      goal.status = "paused";
+      goal.note = `Forever mode reached safety checkpoint (${FOREVER_SOFT_CAP} continuations). Use /goal resume to continue.`;
       save(ctx);
       ctx.ui.notify(goal.note, "info");
       return;
@@ -213,12 +241,15 @@ export default function goalExtension(pi: ExtensionAPI) {
     save(ctx);
     return {
       continue: true,
-      entries: [{
-        type: "custom_message",
-        customType: "goal-continue",
-        content: `The goal is still active: ${goal.text}\n${goal.limit === null ? "Forever mode: continue with the next useful action, or use a bounded wait when there is no new work. Report verified progress with goal_check(status=progress). Do not complete the goal after one cycle or generate repetitive posts. " : "Continue with the next useful action. If finished, call goal_check with status done and verification evidence. "}If blocked or waiting for required user input, call goal_check with status blocked and explain why.`,
-        display: false,
-      }],
+      entries: [
+        ...((event as any).entries ?? []),
+        {
+          type: "custom_message",
+          customType: "goal-continue",
+          content: `The goal is still active: ${goal.text}\n${goal.limit === null ? "Forever mode: continue with the next useful action, or use a bounded wait when there is no new work. Report verified progress with goal_check(status=progress). Do not complete the goal after one cycle or generate repetitive posts. " : "Continue with the next useful action. If finished, call goal_check with status done and verification evidence. "}If blocked or waiting for required user input, call goal_check with status blocked and explain why.`,
+          display: false,
+        },
+      ],
     };
   });
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, symlinkSync, unlinkSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, renameSync, symlinkSync, unlinkSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { baseline, changes } from '../extensions/changes/snapshot.ts';
@@ -33,4 +33,41 @@ test('branch restoration and missing/non-Git snapshots',async t=>{
   function request(id){const message={role:'user',timestamp:Date.now(),content:id};emit('input',{source:'interactive',text:id});emit('message_start',{message});branch.push({type:'message',id,message});emit('context');}
   request('outside');assert.match(await query(),/基线采集失败/);execFileSync('git',['init','-q',tmp]);request('inside');const saved=branch.slice();writeFileSync(join(tmp,'sample'),'new');assert.match(await query(),/sample/);
   branch=[];emit('session_tree');assert.match(await query(),/尚无/);branch=saved;emit('session_start');assert.match(await query(),/sample/);unlinkSync(saved.at(-1).data.file);assert.match(await query(),/失效/);
+});
+
+test('unchanged large files are fingerprinted once across requests and re-read after a write', async t => {
+  const {default: fs} = await import('node:fs');
+  const {syncBuiltinESMExports} = await import('node:module');
+  const tmp = mkdtempSync(join(tmpdir(), 'changes-io-'));
+  t.after(() => rmSync(tmp, {recursive:true}));
+  const repo = join(tmp, 'repo'), store = join(tmp, 'snapshots');
+  mkdirSync(repo);
+  execFileSync('git', ['-C', repo, 'init', '-q']);
+  const large = join(repo, 'large.bin');
+  writeFileSync(large, Buffer.alloc(2 * 1024 * 1024));
+  const open = fs.openSync;
+  let reads = 0;
+  const mock = t.mock.method(fs, 'openSync', (path, ...args) => {
+    if (String(path).endsWith('/large.bin') && args[0] === 'r') reads++;
+    return open(path, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  baseline(repo, store);
+  assert.equal(reads, 1);
+  const second = baseline(repo, store);
+  assert.match(changes(second, repo), /无变化/);
+  assert.equal(reads, 1);
+  writeFileSync(large, Buffer.alloc(2 * 1024 * 1024, 1));
+  assert.match(changes(second, repo), /工作区 修改  large.bin/);
+  assert.equal(reads, 2);
+  const third = baseline(repo, store);
+  const replacement = join(tmp, 'replacement');
+  writeFileSync(replacement, Buffer.alloc(2 * 1024 * 1024, 2));
+  renameSync(replacement, large);
+  assert.match(changes(third, repo), /工作区 修改  large.bin/);
+  const fourth = baseline(repo, store);
+  chmodSync(large, 0o755);
+  assert.match(changes(fourth, repo, 'large.bin'), /100644 → 100755/);
+
 });

@@ -1,50 +1,22 @@
-/**
- * ssh-run.ts — 远程命令执行 + 远程 sudo 审批
- *
- * 痛点：
- *   1. 让 pi 在远端跑命令时，模型得手工拼 `ssh host "…"`，转义/超时/输出截断全靠碰运气；
- *   2. 远端需要 sudo 的命令没有任何审批环节。
- *
- * 提供：
- *   - `ssh_run` 工具：在远端主机执行 shell 命令，自动处理 cwd、超时与输出截断；
- *     host 省略时使用 `/remote default` 设置的默认主机。
- *   - 远程 sudo/su/pkexec（尽力而为的正则识别，含绝对路径与引号上下文）→ 先弹确认框（与本地 ask_sudo
- *     同款 UX），拒绝即中止。sudo/sudoedit 先静默探测免密/票据；需要密码时 pi 让出前台真终端
- *     （官方 interactive-shell 同款机制）：你直接输 sudo 密码——密码走 键盘→内核 tty→ssh→远端
- *     pty，完全不经插件/模型/会话；输出实时显示在你的终端，pi 不记录正文、只回收退出码。
- *     su/pkexec 无法预校验 → 原样执行 + 手动 `ssh -t` 指引。
- *     ⚠️ 识别是尽力而为、不是安全边界：命令文本匹配无法保证脚本内部嵌套的提权操作经过审批，
- *     真正的特权边界仍应在远端 sudoers / 主机本身。
- *   - `/remote` 命令：default <主机>|off、test [主机]、hosts（列 ~/.ssh/config 别名）。
- *
- * 连接：BatchMode=yes（密钥认证，禁止交互输密码）+ `-T -n`（无 TTY、不占 stdin）
- *   + ControlMaster 复用（ControlPersist 15m，僵死 socket 自动绕过重试一次）。
- *   首次连接的新主机请先手动 ssh 一次完成主机密钥确认。
- */
-
+import { isIP } from "node:net";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { spawn } from "node:child_process";
+// child_process 默认导出单独引一份：tests/workflows.test.mjs 靠 t.mock.method 统计 spawn
+// 调用来验证预检与交互派发共用同一期限与目标，而 bun 下具名 ESM 绑定不会被桩替换。
+import childProcess from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-// ---------- 配置 ----------
 
 const AGENT_DIR = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
 const SETTINGS_FILE = path.join(AGENT_DIR, "cache", "ssh-remote.json");
 
-/** 默认命令超时（秒） */
 const DEFAULT_TIMEOUT_SEC = 120;
-/** 命令超时上限（秒） */
 const MAX_TIMEOUT_SEC = 3600;
-/** 返回给模型的最大输出长度（字符，尾部截取） */
 const OUTPUT_LIMIT = 40_000;
-/** 单次 ssh 输出捕获上限（超出由 pi 终止命令） */
 const MAX_BUFFER = 8 * 1024 * 1024;
-/** ssh 连接层超时（秒） */
 const CONNECT_TIMEOUT_SEC = 10;
-/** ControlMaster 连接复用保活时间 */
 const CONTROL_PERSIST = "15m";
 
 const CONTROL_PATH = path.join(os.homedir(), ".ssh", "control-%C");
@@ -64,40 +36,107 @@ function saveSettings() {
 		fs.mkdirSync(path.dirname(SETTINGS_FILE), { recursive: true });
 		fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2) + "\n");
 	} catch {
-		/* 设置写失败不影响功能 */
 	}
 }
 
-// ---------- 辅助 ----------
 
-/** 目标必须是合法的 ssh destination（别名或 user@host[:port]），防止被当成 ssh 选项 */
-function validHost(host: string): boolean {
-	return (
-		host.length > 0 &&
-		!host.startsWith("-") &&
-		!host.includes("=") &&
-		!/[\s\x00-\x1f\x7f]/.test(host)
-	);
+function destinationArgs(host: string): string[] | undefined {
+	if (!host || host.startsWith("-") || /[=\s\x00-\x1f\x7f]/.test(host)) return;
+	const match = /^(?:([^@:/]+)@)?(?:\[([^\]]+)\]|([^@:\[\]]+))(?::([0-9]+))?$/.exec(host);
+	if (!match) {
+		const bare = host.split("@");
+		if (bare.length <= 2 && isIP(bare.at(-1)!) === 6) return ["--", host];
+		return;
+	}
+	const [, user, ipv6, name, port] = match;
+	if (ipv6 && isIP(ipv6) !== 6) return;
+	if (port && (Number(port) < 1 || Number(port) > 65535)) return;
+	const target = (user ? user + "@" : "") + (ipv6 ?? name);
+	return port ? ["-p", port, "--", target] : ["--", target];
 }
 
-/** POSIX 单引号转义，用于远端 shell 的 cwd 参数 */
 function shQuote(s: string): string {
 	return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
-/**
- * 尽力而为的提权命令识别（保守方向宁可误报）：覆盖绝对路径（/usr/bin/sudo）、引号上下文，
- * 以及 su 的全部形态 —— 任意目标用户（su postgres -c …）、长选项（su --login）、裸 su。
- * 代价是自然文本（如 "fake su story"）也会触发确认框；命令文本匹配无法保证脚本内部
- * 嵌套的提权操作经过审批，真正的边界在远端 sudoers
- */
-const PRIV_SEP = "[\\s;&|(`<>!\"'/]";
-const SUDO_RE = new RegExp(`(?:^|${PRIV_SEP})(?:sudo|sudoedit|pkexec|su)\\b`, "i");
-function mentionsSudo(command: string): boolean {
-	return SUDO_RE.test(command);
+function commandHeads(command: string): string[] {
+	const heads: string[] = [];
+	const segments: string[] = [];
+	let cur = "";
+	let inSingle = false;
+	let inDouble = false;
+	let escaped = false;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		const next = command[i + 1] ?? "";
+		if (escaped) {
+			cur += ch;
+			escaped = false;
+			continue;
+		}
+		if (inSingle) {
+			cur += ch;
+			if (ch === "'") inSingle = false;
+			continue;
+		}
+		if (ch === "\\") {
+			cur += ch;
+			escaped = true;
+			continue;
+		}
+		if (ch === '"') {
+			inDouble = !inDouble;
+			cur += ch;
+			continue;
+		}
+		if (inDouble) {
+			cur += ch;
+			continue;
+		}
+		if (ch === "'") {
+			inSingle = true;
+			cur += ch;
+			continue;
+		}
+		if (ch === ";" || ch === "\n") {
+			if (cur.trim()) segments.push(cur.trim());
+			cur = "";
+			continue;
+		}
+		if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+			if (cur.trim()) segments.push(cur.trim());
+			cur = "";
+			i += 1;
+			continue;
+		}
+		if (ch === "|") {
+			if (cur.trim()) segments.push(cur.trim());
+			cur = "";
+			continue;
+		}
+		cur += ch;
+	}
+	if (cur.trim()) segments.push(cur.trim());
+	for (const seg of segments) {
+		const cleaned = seg.replace(/^[(![\s]+/, "");
+		const tokens = cleaned.split(/\s+/);
+		let idx = 0;
+		while (idx < tokens.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]) || tokens[idx] === "env" || tokens[idx] === "command" || tokens[idx] === "nohup" || tokens[idx] === "time")) {
+			idx += 1;
+		}
+		const head = tokens[idx];
+		if (head) heads.push(path.basename(head.replace(/^["']|["']$/g, "")).toLowerCase());
+	}
+	return heads;
 }
 
-/** 远端 sudo 密码类失败 → 给出 NOPASSWD 配置指引（中英文 sudo 报错都识别） */
+const PRIV_HEADS = new Set(["sudo", "sudoedit", "pkexec", "su"]);
+const SUDO_HEADS = new Set(["sudo", "sudoedit"]);
+
+function mentionsSudo(command: string): boolean {
+	return commandHeads(command).some(h => PRIV_HEADS.has(h));
+}
+
 function sudoPasswordHint(output: string): string | null {
 	if (
 		/a terminal is required|no password was provided|a password is required|incorrect password|authentication failure|需要终端来进行身份验证|需要密码|读取密码|密码错误|认证失败|身份验证失败/i.test(
@@ -108,25 +147,16 @@ function sudoPasswordHint(output: string): string | null {
 	return null;
 }
 
-/** 远端 sudo 密码类报错判定（中英文）。仅用于给非交互失败结果附手动指引；
- * 通道在首次执行前已选定，认证失败一律如实返回退出码，绝不触发自动重跑 */
 function isSudoPasswordNeeded(output: string): boolean {
 	return /a password is required|no password was provided|a terminal is required|incorrect password|authentication failure|需要终端来进行身份验证|需要密码|读取密码|密码错误|认证失败|身份验证失败/i.test(
 		output,
 	);
 }
 
-/** 命令里是否有可走凭据票据机制的 sudo/sudoedit（su、pkexec 无法预校验） */
 function hasSudoToken(cmd: string): boolean {
-	return new RegExp(`(?:^|${PRIV_SEP})(?:sudo|sudoedit)\\b`).test(cmd);
+	return commandHeads(cmd).some(h => SUDO_HEADS.has(h));
 }
 
-/** pi 让出前台真终端的交互式 sudo 会话（pi 官方 interactive-shell 示例同款机制）：
- * TUI stop → 清屏 → `ssh -tt`（stdio: inherit、直连、不套 bash、不记 tee）接管真终端，
- * 用户亲手输入 sudo 密码：密码走 键盘→内核 tty→ssh→远端 pty→sudo，完全不经过插件、
- * 模型、会话；输出实时显示在用户终端，pi 不记录正文，只回收 ssh 的退出码。
- * 会话结束/超时/中止后在 close/error 回调里恢复 TUI；超时或中止被杀的会话不自动重跑
- * （远端命令状态未知）。ControlMaster 复用连接加速；此处不设 BatchMode（允许交互认证）。 */
 function runTtySudo(
 	host: string,
 	shellCmd: string,
@@ -143,47 +173,40 @@ function runTtySudo(
 		process.stdout.write(
 			`\x1b[2J\x1b[H↯ pi 已让出终端 —— 在下面直接与远端交互（sudo 密码由你输入，pi 不经手）\n主机: ${host}\n(Ctrl-C 可中止；结束后 pi 自动接回)\n\n`,
 		);
-		const child = spawn(
+		const child = childProcess.spawn(
 			"ssh",
-			[
-				"-o",
-				`ConnectTimeout=${CONNECT_TIMEOUT_SEC}`,
-				"-o",
-				"ControlMaster=auto",
-				"-o",
-				`ControlPath=${CONTROL_PATH}`,
-				"-o",
-				`ControlPersist=${CONTROL_PERSIST}`,
-				"-tt",
-				host,
-				shellCmd,
-			],
+			[...sshArgs(host, true), shellCmd],
 			{ stdio: "inherit" },
 		);
+		const ignoreSigint = () => {};
+		process.on("SIGINT", ignoreSigint);
+		let killTimer: ReturnType<typeof setTimeout> | undefined;
 		const hardKill = () => {
 			killed = true;
 			try {
 				child.kill("SIGTERM");
-			} catch { /* ignore */ }
-			setTimeout(() => {
+			} catch {  }
+			killTimer = setTimeout(() => {
 				try {
 					child.kill("SIGKILL");
-				} catch { /* ignore */ }
+				} catch {  }
 			}, 1000);
 		};
 		const timer = setTimeout(hardKill, timeoutMs);
 		const onAbort = () => hardKill();
 		signal?.addEventListener("abort", onAbort, { once: true });
-		let settled = false; // error 之后 close 还会补发一次：防重入，TUI 只能恢复一次
+		let settled = false;
 		const finish = () => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
+			if (killTimer) clearTimeout(killTimer);
+			process.off("SIGINT", ignoreSigint);
 			signal?.removeEventListener("abort", onAbort);
 			try {
 				tui.start();
 				tui.requestRender(true);
-			} catch { /* ignore */ }
+			} catch {  }
 			done(null);
 			onEnd({ code: code ?? 1, killed, err: spawnErr });
 		};
@@ -197,37 +220,31 @@ function runTtySudo(
 			code = 1;
 			finish();
 		});
-		// custom 组件从不真正渲染（TUI 已停）；返回空组件直到 done()
 		return { render: () => [], invalidate: () => {} };
 	});
 }
 
-/** 仅供单测：内部纯函数 */
 export const __internals = { hasSudoToken, isSudoPasswordNeeded };
 
-/** ssh 固定参数；mux=false 时不走 ControlMaster（兜底重试用） */
-function sshArgs(host: string, mux: boolean): string[] {
-	const args = ["-o", "BatchMode=yes", "-o", `ConnectTimeout=${CONNECT_TIMEOUT_SEC}`, "-T", "-n"];
-	if (mux)
-		args.push(
-			"-o",
-			"ControlMaster=auto",
-			"-o",
-			`ControlPath=${CONTROL_PATH}`,
-			"-o",
-			`ControlPersist=${CONTROL_PERSIST}`,
-		);
-	args.push("--", host);
-	return args;
+function sshArgs(host: string, interactive = false): string[] {
+	const destination = destinationArgs(host);
+	if (!destination) throw new Error("非法的 SSH 目标");
+	return [
+		"-o", `ConnectTimeout=${CONNECT_TIMEOUT_SEC}`,
+		"-o", "ControlMaster=auto", "-o", `ControlPath=${CONTROL_PATH}`,
+		"-o", `ControlPersist=${CONTROL_PERSIST}`,
+		...(interactive ? ["-tt"] : ["-o", "BatchMode=yes", "-T", "-n"]),
+		...destination,
+	];
 }
 
-/** 解析 ~/.ssh/config 的 Host 别名（忽略通配模式） */
 function sshConfigHosts(): string[] {
 	try {
 		const text = fs.readFileSync(path.join(os.homedir(), ".ssh", "config"), "utf8");
 		const hosts: string[] = [];
 		for (const line of text.split("\n")) {
-			const m = /^Host\s+(.+)$/i.exec(line.trim());
+			const cleaned = line.replace(/#.*$/, "").trim();
+			const m = /^Host(?:\s+|=)(.+)$/i.exec(cleaned);
 			if (!m) continue;
 			for (const h of m[1].split(/\s+/)) {
 				if (h && h !== "*" && !h.includes("*") && !h.includes("?")) hosts.push(h);
@@ -239,14 +256,13 @@ function sshConfigHosts(): string[] {
 	}
 }
 
-/** 连通性探测（/remote default、/remote test 使用） */
 async function probeHost(
 	pi: ExtensionAPI,
 	host: string,
 ): Promise<{ ok: boolean; ms: number; error?: string }> {
 	const t0 = Date.now();
 	try {
-		const r = await pi.exec("ssh", [...sshArgs(host, true), "echo pi-remote-ok"], {
+		const r = await pi.exec("ssh", [...sshArgs(host), "echo pi-remote-ok"], {
 			timeout: 20_000,
 			maxBuffer: 4096,
 		});
@@ -262,16 +278,13 @@ async function probeHost(
 	}
 }
 
-// ---------- 插件主体 ----------
 
 export default function (pi: ExtensionAPI) {
 	loadSettings();
 
-	// ControlMaster socket 目录懒建（与 ssh 自身行为一致）
 	try {
-		fs.mkdirSync(path.join(os.homedir(), ".ssh"), { recursive: true });
+		fs.mkdirSync(path.join(os.homedir(), ".ssh"), { recursive: true, mode: 0o700 });
 	} catch {
-		/* ignore */
 	}
 
 	pi.registerTool({
@@ -304,14 +317,14 @@ export default function (pi: ExtensionAPI) {
 			),
 		}),
 		async execute(_id, params, signal, _onUpdate, ctx) {
+			if (!params.host?.trim()) loadSettings();
 			const host = (params.host?.trim() || settings.defaultHost || "").trim();
 			if (!host)
 				throw new Error("未指定 host，且未设置默认主机。先运行 /remote default <主机>，或显式传 host。");
-			if (!validHost(host)) throw new Error(`非法的 SSH 目标: ${JSON.stringify(host)}`);
+			if (!destinationArgs(host)) throw new Error(`非法的 SSH 目标: ${JSON.stringify(host)}`);
 			const command = (params.command ?? "").trim();
 			if (!command) throw new Error("command 不能为空。");
 
-			// 远程提权 → 先征求用户批准（同本地 ask_sudo 的体验）
 			if (mentionsSudo(command)) {
 				if (!ctx.hasUI)
 					throw new Error("远程 sudo 命令需要交互确认，但当前 pi 会话没有 UI。");
@@ -327,40 +340,40 @@ export default function (pi: ExtensionAPI) {
 				MAX_TIMEOUT_SEC,
 			);
 			let shell = command;
-			if (params.cwd?.trim()) shell = `cd ${shQuote(params.cwd.trim())} && ${command}`;
+			if (params.cwd?.trim()) shell = `cd ${shQuote(params.cwd.trim())} && {\n${command}\n}`;
 
 			const t0 = Date.now();
-			const run = (mux: boolean) =>
-				pi.exec("ssh", [...sshArgs(host, mux), shell], {
+			const remaining = () => {
+				signal?.throwIfAborted();
+				const ms = timeoutSec * 1000 - (Date.now() - t0);
+				if (ms <= 0) throw new Error(`SSH 操作已超时（${timeoutSec}s）`);
+				return ms;
+			};
+			const run = () =>
+				pi.exec("ssh", [...sshArgs(host), shell], {
 					signal,
-					timeout: timeoutSec * 1000,
+					timeout: remaining(),
 					maxBuffer: MAX_BUFFER,
 				});
 			try {
 				let result: any;
-				let output = "";
 				let interactive = false;
 				const sudoable = mentionsSudo(command) && hasSudoToken(command);
 
-				// sudo/sudoedit 且有 UI：在首次执行前用 `sudo -n true` 探测当前认证状态以选定通道
-				// （探测不改动任何东西，但可能在远端留下 sudo 审计记录），
-				// 选定后不再切换（as-is 中途撞密码墙也不重跑——前缀副作用可能已执行，宁可如实报失败）
 				if (sudoable && ctx.hasUI) {
-					const probe = await pi.exec("ssh", [...sshArgs(host, true), "sudo -n true"], {
+					const probe = await pi.exec("ssh", [...sshArgs(host), "sudo -n true"], {
 						signal,
-						timeout: Math.min(30_000, timeoutSec * 1000),
+						timeout: Math.min(30_000, remaining()),
 						maxBuffer: 4096,
 					});
 					if (probe.code === 0 || probe.code === 255) {
-						// 0=免密/有票据 255=SSH 层故障 → 原样执行一次（透传真实结果）
-						result = await run(true);
+						result = await run();
 					} else if (ctx.mode === "tui" && process.stdout.isTTY) {
-						// 需要密码 → pi 让出前台真终端：你亲手输 sudo 密码（密码不经插件、不进会话）
 						result = await new Promise<any>((resolve) =>
 							runTtySudo(
 								host,
 								shell,
-								Math.max(timeoutSec, 300) * 1000,
+								remaining(),
 								signal,
 								ctx,
 								(info) =>
@@ -375,23 +388,12 @@ export default function (pi: ExtensionAPI) {
 						);
 						interactive = true;
 					} else {
-						// 非 TUI 会话（RPC/重定向输出）无法让出终端 → 原样执行，失败时给手动指引
-						result = await run(true);
+						result = await run();
 					}
 				} else {
-					result = await run(true);
+					result = await run();
 				}
-				output = [result.stdout, result.stderr].filter(Boolean).join("\n");
-				// ControlMaster 僵死 socket 兜底：去掉复用再试一次
-				if (
-					!interactive &&
-					result.code === 255 &&
-					/mux|ControlSocket|Multiplexor/i.test(output)
-				) {
-					result = await run(false);
-					output = [result.stdout, result.stderr].filter(Boolean).join("\n");
-				}
-
+				const output = [result.stdout, result.stderr].filter(Boolean).join("\n");
 				const timedOut =
 					Boolean(result.killed) && Date.now() - t0 >= timeoutSec * 1000 - 250;
 
@@ -406,7 +408,7 @@ export default function (pi: ExtensionAPI) {
 				const notes: string[] = [`[ssh ${host} · exit ${result.code}]`];
 				if (result.code === 255)
 					notes.push(
-						"ssh 连接失败：检查 ~/.ssh/config 别名、密钥认证（BatchMode 禁止交互输密码）与主机密钥（首次连接请先手动 ssh 一次）。",
+						"SSH 返回 255，远端执行结果未知。请核实远端状态。检查 ~/.ssh/config 别名、密钥认证（BatchMode 禁止交互输密码）与主机密钥（首次连接请先手动 ssh 一次）。",
 					);
 				if (interactive) {
 					notes.push(
@@ -417,7 +419,6 @@ export default function (pi: ExtensionAPI) {
 							"会话被本地终止（超时 / 中止）：远端命令状态未知，未自动重跑——请先核实远端状态，必要时重新运行。",
 						);
 				} else {
-					// 不看 exit code 直接扫描：管道（sudo x | tail）会用末段 exit 0 掩盖 sudo 失败
 					const pw = sudoPasswordHint(output);
 					if (pw) notes.push(pw);
 				}
@@ -444,7 +445,6 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// /remote — 默认主机与连通性管理
 	pi.registerCommand("remote", {
 		description: "SSH 远程执行设置：default <主机>|off、test [主机]、hosts",
 		handler: async (args: string, ctx) => {
@@ -478,7 +478,7 @@ export default function (pi: ExtensionAPI) {
 					saveSettings();
 					return ctx.ui.notify("已清除默认远程主机", "info");
 				}
-				if (!validHost(target))
+				if (!destinationArgs(target))
 					return ctx.ui.notify(`非法的 SSH 目标: ${JSON.stringify(target)}`, "error");
 				const probe = await probeHost(pi, target);
 				if (!probe.ok)
@@ -494,7 +494,7 @@ export default function (pi: ExtensionAPI) {
 			if (sub === "test") {
 				const target = rest[0] || settings.defaultHost || "";
 				if (!target) return ctx.ui.notify("未指定主机，且未设置默认主机", "warning");
-				if (!validHost(target))
+				if (!destinationArgs(target))
 					return ctx.ui.notify(`非法的 SSH 目标: ${JSON.stringify(target)}`, "error");
 				const probe = await probeHost(pi, target);
 				return ctx.ui.notify(

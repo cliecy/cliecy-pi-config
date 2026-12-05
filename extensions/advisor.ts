@@ -1,20 +1,3 @@
-/**
- * advisor.ts — Executor-Advisor extension with bidirectional Main <-> Advisor dialogue.
- *
- * Features:
- * 1. `advisor` tool: Main model (Executor) can consult a stronger Advisor model;
- *    Advisor can ask Main clarifying questions (`advisor_session`) and receive replies.
- * 2. `/advisor` command:
- *    - `/advisor model [spec]` — select Advisor model from magpie (or any provider), persisted in advisor.json
- *    - `/advisor <question>` — manually consult Advisor on current session context
- *    - `/advisor relay` — forward Advisor's pending question to Main so Main answers and replies
- *    - `/advisor auto on|off` — toggle automatic error & pre-settle review hooks
- *    - `/advisor on|off` / `/advisor status` / `/advisor dismiss`
- * 3. Automatic hooks:
- *    - Consecutive tool failure hook (`tool_result`): auto-consults Advisor after N consecutive tool errors
- *    - Pre-settle review hook (`agent_before_settle`): quick sanity check after substantial work
- */
-
 import { uuidv7 } from "@earendil-works/pi-ai";
 import type { AssistantMessage, Message, Model, UserMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -22,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Type } from "typebox";
+import { completeAux } from "./_shared/aux-llm.ts";
 
 const AGENT_DIR = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
 const CONFIG_FILE = path.join(AGENT_DIR, "advisor.json");
@@ -37,7 +21,7 @@ const MUTATING_TOOLS = new Set(["edit", "write", "bash"]);
 
 interface AdvisorConfig {
 	enabled: boolean;
-	model: string | null; // "magpie/auto/gpt-6.1-sol" or null for auto-select
+	model: string | null;
 	autoOnError: boolean;
 	autoReview: boolean;
 	autoInterject: boolean;
@@ -48,7 +32,7 @@ const DEFAULT_CONFIG: AdvisorConfig = {
 	enabled: true,
 	model: null,
 	autoOnError: true,
-	autoReview: true,
+	autoReview: false,
 	autoInterject: false,
 	errorThreshold: 3,
 };
@@ -149,7 +133,6 @@ function saveConfig(cfg: AdvisorConfig): void {
 		fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true });
 		fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2) + "\n", "utf8");
 	} catch {
-		// best-effort persistence
 	}
 }
 
@@ -212,10 +195,6 @@ function modelKey(m: { provider: string; id: string }): string {
 	return `${m.provider}/${m.id}`;
 }
 
-/**
- * Resolve a model spec (e.g. "magpie/auto/gpt-6.1-sol" or "auto/gpt-6.1-sol")
- * against the model registry, prioritizing the `magpie` provider.
- */
 function findModelBySpec(ctx: ExtensionContext, spec: string): Model<any> | undefined {
 	const trimmed = spec.trim();
 	if (!trimmed) return undefined;
@@ -232,7 +211,6 @@ function findModelBySpec(ctx: ExtensionContext, spec: string): Model<any> | unde
 		}
 	}
 
-	// Bare model id (including magpie ids like "auto/gpt-6.1-sol"): prefer magpie
 	const magpieMatch = ctx.modelRegistry.find("magpie", trimmed);
 	if (magpieMatch) return magpieMatch;
 
@@ -247,7 +225,6 @@ function resolveAdvisorModel(ctx: ExtensionContext, cfg: AdvisorConfig): Model<a
 		if (found) return found;
 	}
 
-	// Auto-select: prefer magpie/auto/gpt-6.1-sol, then other magpie scoped/auto/group models
 	const defaultMagpie = ctx.modelRegistry.find("magpie", DEFAULT_MODEL_ID);
 	if (defaultMagpie) return defaultMagpie;
 
@@ -266,7 +243,7 @@ function resolveAdvisorModel(ctx: ExtensionContext, cfg: AdvisorConfig): Model<a
 	const anyMagpie = all.find((m) => m.provider === "magpie" && modelKey(m) !== mainKey);
 	if (anyMagpie) return anyMagpie;
 
-	return ctx.model;
+	return undefined;
 }
 
 function listCandidateModels(ctx: ExtensionContext): Model<any>[] {
@@ -325,7 +302,7 @@ function buildSnapshot(ctx: ExtensionContext, notes: AdvisorNote[] = []): string
 			if (!msg || typeof msg !== "object" || !("role" in msg)) continue;
 
 			if (msg.role === "user") {
-				const text = (msg.content ?? [])
+				const text = typeof msg.content === "string" ? msg.content : (msg.content ?? [])
 					.filter((c: any) => c.type === "text")
 					.map((c: any) => c.text)
 					.join(" ");
@@ -350,7 +327,6 @@ function buildSnapshot(ctx: ExtensionContext, notes: AdvisorNote[] = []): string
 			}
 		}
 	} catch {
-		// snapshot is best-effort
 	}
 
 	return lines.join("\n");
@@ -449,6 +425,10 @@ export default function advisorExtension(pi: ExtensionAPI) {
 			modelKey: modelKey(model),
 		};
 		sessions.set(id, session);
+		if (sessions.size > 20) {
+			const oldest = sessions.keys().next().value;
+			if (oldest) sessions.delete(oldest);
+		}
 		return session;
 	};
 
@@ -458,7 +438,7 @@ export default function advisorExtension(pi: ExtensionAPI) {
 		session: AdvisorSession,
 		systemPrompt: string,
 		signal?: AbortSignal,
-	): Promise<{ response: AssistantMessage; text: string }> => {
+	): Promise<{ response: AssistantMessage | undefined; text: string; aborted: boolean }> => {
 		session.turns += 1;
 		const extraHint =
 			session.turns >= MAX_DIALOGUE_TURNS
@@ -483,15 +463,22 @@ export default function advisorExtension(pi: ExtensionAPI) {
 					]
 				: session.messages;
 
-		const response = await ctx.modelRegistry.complete(
+		const res = await completeAux(
+			ctx,
 			model,
 			{ systemPrompt, messages },
-			{ signal, maxTokens: 2048, cacheRetention: "none", sessionId: uuidv7() },
+			{ signal, maxTokens: 4096, retryMaxTokens: 16384, timeoutMs: 45_000 },
 		);
 
-		session.messages.push(response);
-		const text = extractText(response) || "(empty response)";
-		return { response, text };
+		if (!res.ok) {
+			session.turns = Math.max(0, session.turns - 1);
+			if (res.kind === "aborted") {
+				return { response: res.message, text: "", aborted: true };
+			}
+			throw new Error(res.error || "Advisor request failed.");
+		}
+		session.messages.push(res.message);
+		return { response: res.message, text: res.text, aborted: false };
 	};
 
 	const formatToolOutput = (
@@ -517,7 +504,6 @@ export default function advisorExtension(pi: ExtensionAPI) {
 		};
 	};
 
-	// ---------- Lifecycle ----------
 
 	pi.on("session_start", (_event, ctx) => {
 		config = loadConfig(recordSource);
@@ -557,6 +543,10 @@ export default function advisorExtension(pi: ExtensionAPI) {
 		if (!config.enabled) return;
 		const model = resolveAdvisorModel(ctx, config);
 		if (!model) return;
+		const alreadyInjected = ctx.sessionManager
+			.getBranch()
+			.some((e: any) => e?.type === "custom_message" && e?.customType === "advisor-instructions");
+		if (alreadyInjected) return;
 		return {
 			message: {
 				customType: "advisor-instructions",
@@ -569,7 +559,6 @@ export default function advisorExtension(pi: ExtensionAPI) {
 		};
 	});
 
-	// ---------- Tool: advisor ----------
 
 	pi.registerTool({
 		name: "advisor",
@@ -620,8 +609,8 @@ export default function advisorExtension(pi: ExtensionAPI) {
 					session = createSession(model, promptParts.join("\n\n"));
 				}
 
-				const { response, text } = await runAdvisorTurn(ctx, model, session, ADVISOR_SYSTEM_PROMPT, signal);
-				if (response.stopReason === "aborted") {
+				const { aborted, text } = await runAdvisorTurn(ctx, model, session, ADVISOR_SYSTEM_PROMPT, signal);
+				if (aborted) {
 					throw new Error("Advisor request aborted.");
 				}
 
@@ -645,7 +634,6 @@ export default function advisorExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// ---------- Automatic Hook 1: Consecutive tool errors ----------
 
 	pi.on("tool_result", async (event, ctx) => {
 		if (event.toolName === "advisor") return;
@@ -682,9 +670,9 @@ export default function advisorExtension(pi: ExtensionAPI) {
 			].join("\n\n");
 
 			const session = createSession(model, prompt);
-			const { response, text } = await runAdvisorTurn(ctx, model, session, ADVISOR_SYSTEM_PROMPT, ctx.signal);
+			const { aborted, text } = await runAdvisorTurn(ctx, model, session, ADVISOR_SYSTEM_PROMPT, ctx.signal);
 			updateStatus(ctx);
-			if (response.stopReason === "aborted") return;
+			if (aborted) return;
 
 			const formatted = formatToolOutput(session, text, true);
 			recordNote("error", session.id, text);
@@ -699,14 +687,12 @@ export default function advisorExtension(pi: ExtensionAPI) {
 		}
 	});
 
-	// ---------- Automatic Hook 2: Mid-run interjection (turn_end) ----------
 
 	pi.on("turn_end", async (event, ctx) => {
 		if (!config.enabled || !config.autoInterject || isConsulting) return;
 		if (event.outcome !== "completed") return;
 		if (!event.toolResults || event.toolResults.length === 0) return;
 
-		// Skip if Main just called advisor this turn (avoid self-triggering)
 		if (event.toolResults.some((tr: any) => tr.toolName === "advisor")) return;
 
 		const explicitEdit = event.toolResults.some((tr) => tr.toolName === "edit" || tr.toolName === "write");
@@ -725,12 +711,15 @@ export default function advisorExtension(pi: ExtensionAPI) {
 			].join("\n\n");
 
 			const session = createSession(model, prompt);
-			const { response, text } = await runAdvisorTurn(ctx, model, session, INTERJECT_SYSTEM_PROMPT, ctx.signal);
+			const { aborted, text } = await runAdvisorTurn(ctx, model, session, INTERJECT_SYSTEM_PROMPT, ctx.signal);
 			updateStatus(ctx);
-			if (response.stopReason === "aborted") return;
+			if (aborted) return;
 
 			const parsed = parseAdvisorReply(text);
-			if (parsed.kind === "lgtm") return;
+			if (parsed.kind === "lgtm") {
+				sessions.delete(session.id);
+				return;
+			}
 
 			const formatted = formatToolOutput(session, text, true);
 			recordNote("interject", session.id, text);
@@ -753,7 +742,6 @@ export default function advisorExtension(pi: ExtensionAPI) {
 		}
 	});
 
-	// ---------- Automatic Hook 3: Pre-settle review ----------
 
 	pi.on("agent_before_settle", async (event, ctx) => {
 		if (!config.enabled || !config.autoReview || isConsulting) return;
@@ -765,6 +753,7 @@ export default function advisorExtension(pi: ExtensionAPI) {
 		if (!model) return;
 
 		reviewedThisRun = true;
+		isConsulting = true;
 		updateStatus(ctx, "reviewing…");
 		try {
 			const prompt = [
@@ -773,18 +762,22 @@ export default function advisorExtension(pi: ExtensionAPI) {
 			].join("\n\n");
 
 			const session = createSession(model, prompt);
-			const { response, text } = await runAdvisorTurn(ctx, model, session, REVIEW_SYSTEM_PROMPT, ctx.signal);
+			const { aborted, text } = await runAdvisorTurn(ctx, model, session, REVIEW_SYSTEM_PROMPT, ctx.signal);
 			updateStatus(ctx);
-			if (response.stopReason === "aborted") return;
+			if (aborted) return;
 
 			const parsed = parseAdvisorReply(text);
-			if (parsed.kind === "lgtm") return;
+			if (parsed.kind === "lgtm") {
+				sessions.delete(session.id);
+				return;
+			}
 
 			const formatted = formatToolOutput(session, text, true);
 			recordNote("review", session.id, text);
 			return {
 				continue: true,
 				entries: [
+					...((event as any).entries ?? []),
 					{
 						type: "custom_message",
 						customType: "advisor-review",
@@ -796,10 +789,11 @@ export default function advisorExtension(pi: ExtensionAPI) {
 		} catch {
 			updateStatus(ctx);
 			return;
+		} finally {
+			isConsulting = false;
 		}
 	});
 
-	// ---------- Command: /advisor ----------
 
 	pi.registerCommand("advisor", {
 		description: "Consult advisor, pick magpie advisor model, or toggle auto-hooks (/advisor help)",
@@ -895,6 +889,9 @@ export default function advisorExtension(pi: ExtensionAPI) {
 					ctx.ui.notify("No advisor model available. Set one with /advisor model.", "error");
 					return;
 				}
+				cmdController?.abort();
+				cmdController = new AbortController();
+				const nudgeController = cmdController;
 				updateStatus(ctx, "interjecting…");
 				try {
 					const prompt = [
@@ -904,9 +901,9 @@ export default function advisorExtension(pi: ExtensionAPI) {
 							: `User asked you to interject now. Give the Main agent concise course-correction, guidance, or a QUESTION: if needed.`,
 					].join("\n\n");
 					const session = createSession(model, prompt);
-					const { response, text } = await runAdvisorTurn(ctx, model, session, ADVISOR_SYSTEM_PROMPT);
-					updateStatus(ctx);
-					if (response.stopReason === "aborted") return;
+					const { aborted, text } = await runAdvisorTurn(ctx, model, session, ADVISOR_SYSTEM_PROMPT, nudgeController.signal);
+					if (cmdController === nudgeController) updateStatus(ctx);
+					if (aborted || nudgeController.signal.aborted) return;
 					const formatted = formatToolOutput(session, text, true);
 					recordNote("interject", session.id, text);
 					pi.sendMessage(
@@ -918,8 +915,10 @@ export default function advisorExtension(pi: ExtensionAPI) {
 						{ deliverAs: "steer", triggerTurn: true },
 					);
 				} catch (err) {
-					updateStatus(ctx);
-					ctx.ui.notify(`advisor nudge failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+					if (cmdController === nudgeController) updateStatus(ctx);
+					if (!nudgeController.signal.aborted) {
+						ctx.ui.notify(`advisor nudge failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+					}
 				}
 				return;
 			}
@@ -1004,7 +1003,6 @@ export default function advisorExtension(pi: ExtensionAPI) {
 				return;
 			}
 
-			// Manual consultation: /advisor <question>
 			const model = resolveAdvisorModel(ctx, config);
 			if (!model) {
 				ctx.ui.notify("No advisor model available. Set one with /advisor model.", "error");
@@ -1022,9 +1020,9 @@ export default function advisorExtension(pi: ExtensionAPI) {
 					`User's request to Advisor:\n${input}`,
 				].join("\n\n");
 				const session = createSession(model, prompt);
-				const { response, text } = await runAdvisorTurn(ctx, model, session, ADVISOR_SYSTEM_PROMPT, controller.signal);
-				updateStatus(ctx);
-				if (response.stopReason === "aborted" || controller.signal.aborted) return;
+				const { aborted, text } = await runAdvisorTurn(ctx, model, session, ADVISOR_SYSTEM_PROMPT, controller.signal);
+				if (cmdController === controller) updateStatus(ctx);
+				if (aborted || controller.signal.aborted) return;
 
 				const parsed = parseAdvisorReply(text);
 				recordNote(parsed.kind === "question" ? "question" : "advice", session.id, text);
@@ -1051,7 +1049,7 @@ export default function advisorExtension(pi: ExtensionAPI) {
 					ctx.ui.notify(`advisor: ${truncate(parsed.body, 220)}`, "info");
 				}
 			} catch (err) {
-				updateStatus(ctx);
+				if (cmdController === controller) updateStatus(ctx);
 				if (!controller.signal.aborted) {
 					ctx.ui.notify(`advisor failed: ${err instanceof Error ? err.message : String(err)}`, "error");
 				}

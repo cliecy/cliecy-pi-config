@@ -71,10 +71,19 @@ function loadCache() {
 		discoveryCache = {};
 	}
 }
+function writeAtomic(file: string, content: string) {
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	const tmp = `${file}.${uuidv7()}.tmp`;
+	try {
+		fs.writeFileSync(tmp, content, "utf8");
+		fs.renameSync(tmp, file);
+	} catch {
+		try { fs.rmSync(tmp, { force: true }); } catch { }
+	}
+}
 function saveCache() {
 	try {
-		fs.mkdirSync(path.dirname(CACHE_FILE), { recursive: true });
-		fs.writeFileSync(CACHE_FILE, JSON.stringify(discoveryCache, null, 2));
+		writeAtomic(CACHE_FILE, JSON.stringify(discoveryCache, null, 2));
 	} catch {
 		/* 缓存写失败不影响功能 */
 	}
@@ -94,8 +103,7 @@ function loadSettings() {
 }
 function saveSettings() {
 	try {
-		fs.mkdirSync(path.dirname(SETTINGS_FILE), { recursive: true });
-		fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2) + "\n");
+		writeAtomic(SETTINGS_FILE, JSON.stringify(settings, null, 2) + "\n");
 	} catch {
 		/* 设置写失败不影响功能 */
 	}
@@ -147,21 +155,24 @@ function pickEntry(data: any, modelId: string): any {
 }
 
 async function fetchJson(url: string, headers: Record<string, string>): Promise<any> {
-	const res = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
+	const res = await fetch(url, { headers, signal: AbortSignal.timeout(3000) });
 	if (!res.ok) throw new Error(`HTTP ${res.status}`);
 	return res.json();
 }
 
 let cachedProviderKeys: Record<string, string> | null = null;
 
-/** provider 的 apiKey（懒加载读 models.json；无则空） */
+/** provider 的 apiKey（懒加载读 models.json；忽略 $ENV / !cmd 字面量） */
 function providerApiKey(provider: string): string {
 	if (!cachedProviderKeys) {
 		cachedProviderKeys = {};
 		try {
 			const conf = JSON.parse(fs.readFileSync(MODELS_JSON, "utf8"));
 			for (const [k, v] of Object.entries<any>(conf?.providers ?? {})) {
-				if (v?.apiKey) cachedProviderKeys[k] = String(v.apiKey);
+				const raw = typeof v?.apiKey === "string" ? v.apiKey.trim() : "";
+				if (raw && !raw.startsWith("$") && !raw.startsWith("!")) {
+					cachedProviderKeys[k] = raw;
+				}
 			}
 		} catch {
 			/* ignore */
@@ -306,13 +317,13 @@ async function resolveSummarizer(
 	ctx: any,
 	tokensBefore: number,
 ): Promise<{ cand: SummarizerCandidate } | { skip: string; via: string } | null> {
+	loadSettings();
 	const pref = settings.summarizerModel?.trim();
 	if (!pref) return null;
 	const all = await chatModels(ctx);
 	const model =
 		all.find((m) => `${m.provider}/${m.id}` === pref) ??
-		all.find((m) => m.id === pref) ??
-		all.find((m) => `${m.provider}/${m.id}`.endsWith(pref));
+		all.find((m) => m.id === pref);
 	if (!model) return { skip: "模型注册表中已不存在", via: pref };
 	const via = `${model.provider}/${model.id}`;
 	const d = await discoverWindow(model, false, ctx).catch(() => null);
@@ -321,11 +332,11 @@ async function resolveSummarizer(
 		Number.isFinite(cfgWin) && cfgWin > 0 && cfgWin !== STALE_DEFAULT_WINDOW ? cfgWin : null;
 	const win = d?.window ?? fallbackWin;
 	if (d?.running === false) return { skip: "上游显示该副本未运行（stopped）", via };
-	// 摘要提示词 = 序列化对话 + 系统指令 + 文件清单，比 tokensBefore 多占一些，多留 2k 余量
-	const needed = tokensBefore + SUMMARY_HEADROOM + 2048;
+	const isReasoning = Boolean((model as any).reasoning);
+	const needed = tokensBefore + (isReasoning ? 8192 : SUMMARY_HEADROOM + 2048);
 	if (win != null && win < needed)
 		return { skip: `窗口装不下（约需 ${needed.toLocaleString()} tok，有效 ${win.toLocaleString()}）`, via };
-	return { cand: { model, win, via }, via };
+	return { cand: { model, win, via } };
 }
 
 const SUMMARY_SYSTEM_PROMPT = `You are a conversation summarizer for a coding agent session. Produce a summary in exactly this markdown structure (omit sections with nothing to say; keep every concrete detail an agent needs to continue the work):
@@ -386,12 +397,12 @@ ${customInstructions.trim()}`
 			content: [
 				{
 					type: "text" as const,
-					text: `${SUMMARY_SYSTEM_PROMPT}${previousContext}${focus}
+					text: `${previousContext}${focus}
 
 <conversation>
 ${conversationText}
 </conversation>
-${fileLines.join("\n")}`,
+${fileLines.join("\n")}`.trim(),
 				},
 			],
 			timestamp: Date.now(),
@@ -412,11 +423,18 @@ ${fileLines.join("\n")}`,
 	const timeoutSignal = AbortSignal.timeout(SUMMARY_TIMEOUT_MS);
 	const callSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	try {
-		const response = await ctx.modelRegistry.complete(
-			cand.model,
-			{ messages },
-			{ maxTokens, signal: callSignal, cacheRetention: "none", sessionId: uuidv7() },
-		);
+		const callOpts: Record<string, unknown> = {
+			maxTokens,
+			signal: callSignal,
+			cacheRetention: "none",
+			sessionId: uuidv7(),
+			...(reasoning ? { reasoning: "low" } : {}),
+		};
+		const registry = ctx.modelRegistry as any;
+		const response =
+			typeof registry.streamSimple === "function"
+				? await registry.streamSimple(cand.model, { systemPrompt: SUMMARY_SYSTEM_PROMPT, messages }, callOpts).result()
+				: await registry.complete(cand.model, { systemPrompt: SUMMARY_SYSTEM_PROMPT, messages }, callOpts);
 		const summary = (response?.content ?? [])
 			.filter((c: any): c is { type: "text"; text: string } => c.type === "text")
 			.map((c: any) => c.text)
@@ -486,22 +504,25 @@ export default function (pi: ExtensionAPI) {
 	loadCache();
 	loadSettings();
 
-	// 会话启动：预热探测 + 修正 models.json
-	pi.on("session_start", async (_event, ctx) => {
+	// 会话启动：非阻塞预热探测 + 修正 models.json
+	pi.on("session_start", (_event, ctx) => {
 		compactInFlight = false;
+		loadSettings();
 		const model = ctx.model;
-		if (model)
-			await maybeFixModelsJson(model, (text, level = "info") => ctx.ui.notify(text, level), ctx);
+		if (model) {
+			void maybeFixModelsJson(model, (text, level = "info") => ctx.ui.notify(text, level), ctx).catch(() => {});
+		}
 	});
 
-	// 会中切换模型：探测并尝试修正 models.json
-	pi.on("model_select", async (event, ctx) => {
-		if (event.model)
-			await maybeFixModelsJson(
+	// 会中切换模型：非阻塞探测并尝试修正 models.json
+	pi.on("model_select", (event, ctx) => {
+		if (event.model) {
+			void maybeFixModelsJson(
 				event.model,
 				(text, level = "info") => ctx.ui.notify(text, level),
 				ctx,
-			);
+			).catch(() => {});
+		}
 	});
 
 	pi.on("session_shutdown", () => {
@@ -573,6 +594,7 @@ export default function (pi: ExtensionAPI) {
 					"info",
 				);
 			}
+			compactInFlight = false;
 			return { cancel: true };
 		}
 

@@ -1,21 +1,3 @@
-// ask-sudo 回归测试。
-//
-// 运行（本机 /usr/bin/node 无 TS 支持，用 bun）：
-//   bun test tests/ask-sudo.test.mjs
-// 在带 TypeScript 支持的 node（≥22.18，如 macOS 那台）：
-//   node --test tests/ask-sudo.test.mjs
-//
-// 覆盖：
-//   - 通道选择纯函数（图形会话判定 / 无代理错误分类 / macOS 分类 / 无头兜底通道）
-//   - execute() 的通道选择：桌面 GUI、无头无 TTY 如实失败 + 指引、无头 TUI 让出终端、
-//     桌面无代理自动降级、用户拒绝/取消不二次打扰。
-//   - 让出终端路径通过 ctx.ui.custom 抛标记验证「确实走到让出终端」，不真的 spawn
-//     pkexec/sudo（真实交互需人工在无头机器上验证，见 README）。
-//
-// 两个运行时都独立于仓库运行，pi 自带的 typebox 解析不到——用桩替换：
-// bun 走仓库根 tsconfig.json 的 paths 映射；node 走 registerHooks
-// （旧版本退回 tests/typebox-hooks.mjs）。
-
 import assert from 'node:assert/strict';
 
 const isBun = typeof Bun !== 'undefined';
@@ -39,10 +21,9 @@ if (!isBun) {
 const { test } = isBun ? await import('bun:test') : await import('node:test');
 
 const mod = await import('../extensions/ask-sudo.ts');
-const { hasGraphicalPolkitSession, isPolkitAgentMissing, isMacAuthUnavailable, headlessHandover } =
+const { hasGraphicalPolkitSession, isPolkitAgentMissing, headlessHandover } =
 	mod.__internals;
 
-// ---------- 测试脚手架 ----------
 
 function loadTool(execImpl) {
 	let tool;
@@ -57,7 +38,6 @@ function loadTool(execImpl) {
 	return tool;
 }
 
-/** 记录每次 pi.exec 调用；handler 可按调用返回部分结果对象或直接抛错 */
 function recordingExec(handler) {
 	const calls = [];
 	const exec = async (cmd, args, _opts) => {
@@ -68,7 +48,6 @@ function recordingExec(handler) {
 	return { exec, calls };
 }
 
-/** 哑 ctx：rpc 模式默认不可让出终端；tui 模式的 custom 一被调用即抛标记（阻止真实 spawn） */
 function baseCtx(over = {}) {
 	return {
 		hasUI: true,
@@ -87,15 +66,12 @@ function run(tool, ctx, executable = '/usr/bin/id', args = ['-u']) {
 	return Promise.resolve(tool.execute('t', { executable, args }, undefined, undefined, ctx));
 }
 
-/** 临时覆盖 DISPLAY / WAYLAND_DISPLAY，用完恢复（不依赖各运行时对 t.after 的支持差异；
- *  本机开发机就是图形会话，每条 execute 用例都必须先清场，否则会误走桌面通道）。
- *  execute 用例都是 Linux 场景：同时把 process.platform 伪装成 linux，macOS 上也能跑全套。 */
-async function withEnv(values, fn) {
-	const keys = ['DISPLAY', 'WAYLAND_DISPLAY'];
+async function withEnv(values, fn, platform = 'linux') {
+	const keys = ['DISPLAY', 'WAYLAND_DISPLAY', 'SSH_CONNECTION'];
 	const saved = {};
 	for (const k of keys) saved[k] = process.env[k];
 	const platformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
-	Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+	Object.defineProperty(process, 'platform', { value: platform, configurable: true });
 	try {
 		for (const k of keys) delete process.env[k];
 		for (const [k, v] of Object.entries(values ?? {})) {
@@ -112,7 +88,6 @@ async function withEnv(values, fn) {
 	}
 }
 
-/** 临时覆写 process.stdout.isTTY（tests 下通常非 TTY；交互运行时妥善保存/还原原描述符） */
 async function withTty(value, fn) {
 	const desc = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
 	Object.defineProperty(process.stdout, 'isTTY', { value, configurable: true });
@@ -124,16 +99,13 @@ async function withTty(value, fn) {
 			try {
 				delete process.stdout.isTTY;
 			} catch {
-				/* ignore */
 			}
 		}
 	}
 }
 
-/** gui 认证框点取消 / 无头无代理 的固定输出样本，避免和真实会话共用错误实例 */
 const AGENT_MISSING = 'Error executing command as another user: No authentication agent found.';
 
-// ---------- 纯函数单元测试 ----------
 
 test('图形会话判定：本地 X / Wayland 算图形，X11 转发与无头不算', () => {
 	assert.equal(hasGraphicalPolkitSession({ DISPLAY: ':0' }), true);
@@ -155,20 +127,25 @@ test('pkexec 无代理错误分类：只匹配代理缺失/不可达，不匹配
 		true,
 	);
 	assert.equal(isPolkitAgentMissing('Cannot autolaunch D-Bus without X11 $DISPLAY'), true);
-	// 程序本身缺失（NixOS 无 /usr/bin 时的实测输出）：如实报错，不改道
 	assert.equal(isPolkitAgentMissing('Error accessing /usr/bin/true: No such file or directory'), false);
-	// 用户在桌面认证框点了取消（pkexec 退出码 126）：明确拒绝，不二次打扰
 	assert.equal(isPolkitAgentMissing('Request dismissed'), false);
 	assert.equal(isPolkitAgentMissing(''), false);
 });
 
-test('macOS 分类：用户主动取消(-128)不改道，其余失败可降级', () => {
-	assert.equal(
-		isMacAuthUnavailable('osascript: execution error: User interaction is not allowed. (-1713)'),
-		true,
-	);
-	assert.equal(isMacAuthUnavailable('execution error: User canceled. (-128)'), false);
-	assert.equal(isMacAuthUnavailable(''), false);
+test('macOS returns the original command failure without replay in a terminal', async () => {
+	await withEnv({}, () => withTty(true, async () => {
+		const { exec, calls } = recordingExec(() => ({ code: 1, stderr: 'execution error: operation partially completed (1)' }));
+		await assert.rejects(run(loadTool(exec), baseCtx({ mode: 'tui' })), /partially completed/);
+		assert.equal(calls.length, 1);
+	}), 'darwin');
+});
+
+test('headless RPC returns successful polkit result', async () => {
+	await withEnv({}, async () => {
+		const result = await run(loadTool(async () => ({ code: 0, stdout: 'ok' })), baseCtx());
+		assert.equal(result.details.code, 0);
+		assert.equal(result.content[0].text, 'ok');
+	});
 });
 
 test('无头兜底通道：pkttyagent 优先（polkit ≥127 内置代理失效），缺 pkexec 才 sudo', () => {
@@ -187,7 +164,6 @@ test('无头兜底通道：pkttyagent 优先（polkit ≥127 内置代理失效�
 	assert.equal(headlessHandover(false).cwd, '/');
 });
 
-// ---------- execute 通道选择 ----------
 
 test('桌面通道：--disable-internal-agent + GUI 认证（原行为不变）', async () => {
 	await withEnv({ DISPLAY: ':0' }, async () => {
@@ -228,7 +204,7 @@ test('无头 + 无 TTY + pkexec 缺失：报启动失败并附指引', async () 
 		const tool = loadTool(async () => {
 			throw new Error('spawn pkexec ENOENT');
 		});
-		await assert.rejects(() => run(tool, baseCtx()), /pkexec 无法启动/);
+		await assert.rejects(() => run(tool, baseCtx()), /pkexec 执行异常/);
 		await assert.rejects(() => run(tool, baseCtx()), /交互式终端/);
 	});
 });
@@ -252,37 +228,26 @@ test('无头 + TUI：先探测 pkexec 与 pkttyagent，然后让出终端', asyn
 test('无头 + TUI + pkexec 缺失：改用 sudo 兜底（同样让出终端，不静默改道）', async () => {
 	await withEnv({}, () =>
 		withTty(true, async () => {
-			const tool = loadTool(async () => {
-				throw new Error('spawn pkexec ENOENT');
+			const { exec, calls } = recordingExec(() => ({ code: 1, stderr: 'spawn pkexec ENOENT' }));
+			await assert.rejects(() => run(loadTool(exec), baseCtx({ mode: 'tui' })), /MARKER_NO_SPAWN/);
+			assert.deepEqual(calls, [['pkexec', ['--version']]]);
+		}),
+	);
+});
+
+test('desktop pkexec dispatches once on agent-like business errors, cancellation and transport errors', async () => {
+	await withEnv({ DISPLAY: ':0' }, () => withTty(true, async () => {
+		for (const failure of [{code:127, stderr:AGENT_MISSING}, {code:126, stderr:'Request dismissed'}, new Error('transport interrupted')]) {
+			const { exec, calls } = recordingExec((_cmd, args) => {
+				if (args[0] === '--version') return {code:0};
+				if (failure instanceof Error) throw failure;
+				return failure;
 			});
-			await assert.rejects(() => run(tool, baseCtx({ mode: 'tui' })), /MARKER_NO_SPAWN/);
-		}),
-	);
-});
-
-test('桌面 + 认证代理缺失 + TUI：自动降级 pkexec 文本认证（让出终端重试一次）', async () => {
-	await withEnv({ DISPLAY: ':0' }, () =>
-		withTty(true, async () => {
-			const { exec, calls } = recordingExec((_cmd, args) =>
-				args[0] === '--disable-internal-agent' ? { code: 127, stderr: AGENT_MISSING } : undefined,
-			);
-			const tool = loadTool(exec);
-			await assert.rejects(() => run(tool, baseCtx({ mode: 'tui' })), /MARKER_NO_SPAWN/);
-			// 不重跑整条命令（只多一次 pkttyagent 探测），仅在让出的终端里认证重试
-			assert.deepEqual(calls.map((c) => c[0]), ['pkexec', 'pkttyagent']);
-		}),
-	);
-});
-
-test('桌面 + 用户在 GUI 认证框取消(126)：如实报错，不自动降级、不二次打扰', async () => {
-	await withEnv({ DISPLAY: ':0' }, () =>
-		withTty(true, async () => {
-			const { exec, calls } = recordingExec(() => ({ code: 126, stderr: 'Request dismissed' }));
-			const tool = loadTool(exec);
-			await assert.rejects(() => run(tool, baseCtx({ mode: 'tui' })), /退出码 126/);
-			assert.equal(calls.length, 1);
-		}),
-	);
+			await assert.rejects(run(loadTool(exec), baseCtx({mode:'tui'})),
+				failure instanceof Error ? /transport interrupted/ : new RegExp(failure.stderr.replace(/[.*+?^$()|[\]\\]/g, '\\$&')));
+			assert.deepEqual(calls, [['pkexec',['--version']], ['pkexec',['--disable-internal-agent','/usr/bin/id','-u']]]);
+		}
+	}));
 });
 
 test('参数与平台校验保持原样', async () => {

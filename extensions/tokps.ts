@@ -1,23 +1,30 @@
-/**
- * tokps - shows request-average tokens/second in the footer status area.
- *
- * - While streaming: estimated tokens (chars/4) divided by full request time.
- * - On completion: reported output tokens divided by Pi's recorded request duration.
- *
- * Both include time to first token: buffered delivery and hidden reasoning make
- * client-observed delta timing unsuitable for measuring model generation speed.
- * Loads automatically from ~/.pi/agent/extensions/ (use /reload to pick it up).
- */
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-
-const CHARS_PER_TOKEN = 4; // rough estimate for live display
+const ASCII_CHARS_PER_TOKEN = 4;
+const CJK_CHARS_PER_TOKEN = 1.5;
 const UPDATE_INTERVAL_MS = 200;
 const MIN_LIVE_ELAPSED_MS = 1000;
 
+function estimateDeltaTokens(delta: string): number {
+	let cjk = 0;
+	for (let i = 0; i < delta.length; i++) {
+		const code = delta.charCodeAt(i);
+		if (
+			(code >= 0x3000 && code <= 0x9fff) ||
+			(code >= 0xac00 && code <= 0xd7af) ||
+			(code >= 0xf900 && code <= 0xfaff) ||
+			(code >= 0xff00 && code <= 0xffef)
+		) {
+			cjk += 1;
+		}
+	}
+	const ascii = delta.length - cjk;
+	return ascii / ASCII_CHARS_PER_TOKEN + cjk / CJK_CHARS_PER_TOKEN;
+}
+
 export default function (pi: ExtensionAPI) {
 	let startedAt: number | undefined;
-	let chars = 0;
+	let estimatedTokens = 0;
 	let lastRender = 0;
 
 	const fmt = (tokPerSec: number, estimated: boolean) => {
@@ -25,22 +32,28 @@ export default function (pi: ExtensionAPI) {
 		return `⚡ ${estimated ? "~" : ""}${v} tok/s avg`;
 	};
 
-	pi.on("session_start", (_event, ctx) => {
+	const setStatus = (ctx: ExtensionContext, value: string | undefined) => {
+		if (ctx.hasUI !== false) ctx.ui.setStatus("tokps", value);
+	};
+
+	const reset = (_event: unknown, ctx: ExtensionContext) => {
 		startedAt = undefined;
-		chars = 0;
+		estimatedTokens = 0;
 		lastRender = 0;
-		ctx.ui.setStatus("tokps", undefined);
-	});
+		setStatus(ctx, undefined);
+	};
+
+	pi.on("session_start", reset);
+	pi.on("session_tree", reset);
 
 	pi.on("message_start", (event, ctx) => {
 		if (event.message.role !== "assistant") return;
-		// Some providers emit message_start only after waiting for the response.
 		const timestamp = event.message.timestamp;
 		const alreadyElapsed = Number.isFinite(timestamp) ? Math.max(0, Date.now() - timestamp) : 0;
 		startedAt = performance.now() - alreadyElapsed;
-		chars = 0;
+		estimatedTokens = 0;
 		lastRender = startedAt;
-		ctx.ui.setStatus("tokps", undefined);
+		setStatus(ctx, undefined);
 	});
 
 	pi.on("message_update", (event, ctx) => {
@@ -48,13 +61,13 @@ export default function (pi: ExtensionAPI) {
 		const ev = event.assistantMessageEvent;
 		if (ev.type !== "text_delta" && ev.type !== "thinking_delta" && ev.type !== "toolcall_delta") return;
 		if (!ev.delta.length) return;
-		chars += ev.delta.length;
+		estimatedTokens += estimateDeltaTokens(ev.delta);
 
 		const now = performance.now();
 		const elapsedMs = now - startedAt;
 		if (elapsedMs < MIN_LIVE_ELAPSED_MS || now - lastRender < UPDATE_INTERVAL_MS) return;
 		lastRender = now;
-		ctx.ui.setStatus("tokps", fmt((chars / CHARS_PER_TOKEN) / (elapsedMs / 1000), true));
+		setStatus(ctx, fmt(estimatedTokens / (elapsedMs / 1000), true));
 	});
 
 	pi.on("message_end", (event, ctx) => {
@@ -67,12 +80,12 @@ export default function (pi: ExtensionAPI) {
 			: measuredMs;
 		const output = event.message.usage?.output;
 		const reported = typeof output === "number" && Number.isFinite(output) && output > 0;
-		const tokens = reported ? output : chars / CHARS_PER_TOKEN;
+		const tokens = reported ? output : estimatedTokens;
 		if (elapsedMs <= 0 || tokens <= 0) {
-			ctx.ui.setStatus("tokps", undefined);
+			setStatus(ctx, undefined);
 			return;
 		}
 
-		ctx.ui.setStatus("tokps", fmt(tokens / (elapsedMs / 1000), !reported));
+		setStatus(ctx, fmt(tokens / (elapsedMs / 1000), !reported));
 	});
 }

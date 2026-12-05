@@ -34,7 +34,7 @@ test("buffered response uses the full request duration, including hidden reasoni
 	h.delta(400);
 	h.at(10_001);
 	h.end(1000, 10_000);
-	assert.equal(h.status(), "⚡ 100 tok/s avg"); // Previously 1,000,000 tok/s.
+	assert.equal(h.status(), "⚡ 100 tok/s avg");
 });
 
 test("delayed message_start still includes the time spent waiting", (t) => {
@@ -99,7 +99,7 @@ test("legacy duration fallback uses a monotonic clock", (t) => {
 	const h = setup(t);
 	h.start();
 	h.at(2000);
-	t.mock.method(Date, "now", () => 0); // Wall clock correction during a response.
+	t.mock.method(Date, "now", () => 0);
 	h.delta(400);
 	h.end(100, Number.NaN);
 	assert.equal(h.status(), "⚡ 50.0 tok/s avg");
